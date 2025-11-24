@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MiniCraft (HTML/Canvas)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root {
+      --ui-bg: #1c1f24;
+      --ui-fg: #e9edf1;
+      --accent: #4fd1c5;
+    }
+    html, body {
+      margin: 0; height: 100%; background: #0f1216; color: var(--ui-fg);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial;
+    }
+    #wrapper {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      height: 100%;
+    }
+    header, footer {
+      padding: 10px 14px; background: var(--ui-bg); border-bottom: 1px solid #2a2e34;
+    }
+    header { border-bottom: 1px solid #2a2e34; }
+    footer { border-top: 1px solid #2a2e34; }
+    #hud {
+      display: flex; gap: 16px; align-items: center; font-size: 14px;
+    }
+    #hotbar {
+      display: flex; gap: 8px; align-items: center;
+    }
+    .slot {
+      border: 2px solid #333; width: 30px; height: 30px; display: grid; place-items: center;
+      background: #111; color: #ddd; border-radius: 6px; user-select: none;
+    }
+    .slot.active { border-color: var(--accent); box-shadow: 0 0 8px rgba(79,209,197,.4) inset; }
+    #game {
+      display: grid; place-items: center; overflow: hidden;
+    }
+    canvas { border: 0; background: #78c6f0; /* sky */ image-rendering: pixelated; }
+    .hint { opacity: .8; font-size: 13px; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+<div id="wrapper">
+  <header>
+    <div id="hud">
+      <strong>MiniCraft</strong>
+      <div id="coords">x:0 y:0</div>
+      <div class="hint">WASD/Arrow keys to move, Space to jump, 1–4 select block, Left‑click place, Right‑click remove</div>
+    </div>
+  </header>
+
+  <main id="game">
+    <canvas id="canvas" width="960" height="540"></canvas>
+  </main>
+
+  <footer>
+    <div id="hotbar"></div>
+  </footer>
+</div>
+
+<script>
+/* ---- Config ---- */
+const TILE = 24;                 // pixels per tile
+const WORLD_W = 80;              // tiles horizontally
+const WORLD_H = 48;              // tiles vertically
+const GRAVITY = 0.35;
+const MOVE_SPEED = 0.18;
+const AIR_ACCEL = 0.08;
+const FRICTION = 0.8;
+const JUMP_VEL = -6.2;
+const MAX_RUN = 2.8;
+
+/* ---- Blocks ---- */
+const Blocks = {
+  AIR: 0,
+  DIRT: 1,
+  STONE: 2,
+  WOOD: 3,
+  LEAF: 4
+};
+const BlockMeta = {
+  [Blocks.AIR]:  { name: "Air",  solid: false, color: null },
+  [Blocks.DIRT]: { name: "Dirt", solid: true,  color: "#7b4f2b" },
+  [Blocks.STONE]:{ name: "Stone",solid: true,  color: "#8a8f9b" },
+  [Blocks.WOOD]: { name: "Wood", solid: true,  color: "#9c6d3b" },
+  [Blocks.LEAF]: { name: "Leaf", solid: false, color: "#2fae4a" }
+};
+
+const Hotbar = [Blocks.DIRT, Blocks.STONE, Blocks.WOOD, Blocks.LEAF];
+let selectedSlot = 0;
+
+/* ---- World ---- */
+const world = new Array(WORLD_W * WORLD_H).fill(Blocks.AIR);
+const idx = (x, y) => (y * WORLD_W + x);
+const inBounds = (x, y) => x >= 0 && y >= 0 && x < WORLD_W && y < WORLD_H;
+
+function generateWorld() {
+  // Simple heightmap ground
+  const base = Math.floor(WORLD_H * 0.65);
+  for (let x = 0; x < WORLD_W; x++) {
+    const noise = Math.round(Math.sin(x * 0.13) * 3 + Math.cos(x * 0.07) * 2);
+    const height = base + noise;
+    for (let y = height; y < WORLD_H; y++) {
+      const b = y < height + 3 ? Blocks.DIRT : Blocks.STONE;
+      world[idx(x, y)] = b;
+    }
+    // occasional tree
+    if (Math.random() < 0.06 && height > 6) {
+      const trunkH = 4 + Math.floor(Math.random() * 3);
+      for (let t = 0; t < trunkH; t++) {
+        if (inBounds(x, height - 1 - t)) world[idx(x, height - 1 - t)] = Blocks.WOOD;
+      }
+      // leaves blob
+      for (let lx = -2; lx <= 2; lx++)
+        for (let ly = -2; ly <= 2; ly++) {
+          if (Math.abs(lx) + Math.abs(ly) <= 3 && inBounds(x + lx, height - trunkH - 1 + ly)) {
+            world[idx(x + lx, height - trunkH - 1 + ly)] = Blocks.LEAF;
+          }
+        }
+    }
+  }
+}
+generateWorld();
+
+/* ---- Player ---- */
+const player = {
+  x: WORLD_W / 2,
+  y: 10,
+  vx: 0,
+  vy: 0,
+  w: 0.8, // width in tiles
+  h: 1.8, // height in tiles
+  onGround: false
+};
+
+/* ---- Input ---- */
+const keys = new Set();
+window.addEventListener('keydown', e => {
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space","KeyW","KeyA","KeyS","KeyD"].includes(e.code)) e.preventDefault();
+  keys.add(e.code);
+  if (e.code.startsWith("Digit")) {
+    const n = Number(e.code.replace("Digit","")) - 1;
+    if (n >= 0 && n < Hotbar.length) selectedSlot = n;
+    renderHotbar();
+  }
+});
+window.addEventListener('keyup', e => keys.delete(e.code));
+
+/* ---- Canvas / Camera ---- */
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let camX = 0, camY = 0;
+
+function worldToScreen(wx, wy) {
+  return { sx: Math.floor(wx * TILE - camX), sy: Math.floor(wy * TILE - camY) };
+}
+
+/* ---- Physics helpers ---- */
+function isSolidAt(tx, ty) {
+  if (!inBounds(tx, ty)) return true; // out of bounds = solid
+  const b = world[idx(tx, ty)];
+  return BlockMeta[b].solid;
+}
+
+function aabbCollide(px, py, w, h) {
+  // Check tiles overlapped by player box
+  const left = Math.floor(px);
+  const right = Math.floor(px + w - 1e-6);
+  const top = Math.floor(py);
+  const bottom = Math.floor(py + h - 1e-6);
+  for (let ty = top; ty <= bottom; ty++) {
+    for (let tx = left; tx <= right; tx++) {
+      if (isSolidAt(tx, ty)) return true;
+    }
+  }
+  return false;
+}
+
+/* ---- Game loop ---- */
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.04, (now - last) / 1000); // clamp dt
+  update(dt);
+  render();
+  last = now;
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ---- Update ---- */
+function update(dt) {
+  // Horizontal input
+  const left = keys.has("ArrowLeft") || keys.has("KeyA");
+  const right = keys.has("ArrowRight") || keys.has("KeyD");
+  const onGround = player.onGround;
+
+  const accel = onGround ? MOVE_SPEED : AIR_ACCEL;
+  if (left) player.vx -= accel;
+  if (right) player.vx += accel;
+  if (!left && !right) player.vx *= onGround ? FRICTION : 0.98;
+
+  // Clamp run speed
+  player.vx = Math.max(-MAX_RUN, Math.min(MAX_RUN, player.vx));
+
+  // Jump
+  if ((keys.has("Space") || keys.has("ArrowUp") || keys.has("KeyW")) && player.onGround) {
+    player.vy = JUMP_VEL;
+    player.onGround = false;
+  }
+
+  // Gravity
+  player.vy += GRAVITY;
+
+  // Attempt move X
+  let newX = player.x + player.vx * dt * 60 / TILE; // normalize by TILE feel
+  if (aabbCollide(newX, player.y, player.w, player.h)) {
+    // resolve X
+    if (player.vx > 0) {
+      newX = Math.floor(player.x + player.w) - player.w;
+    } else if (player.vx < 0) {
+      newX = Math.ceil(player.x);
+    }
+    player.vx = 0;
+  }
+  player.x = newX;
+
+  // Attempt move Y
+  let newY = player.y + player.vy * dt * 60 / TILE;
+  player.onGround = false;
+  if (aabbCollide(player.x, newY, player.w, player.h)) {
+    if (player.vy > 0) {
+      newY = Math.floor(player.y + player.h) - player.h;
+      player.onGround = true;
+    } else if (player.vy < 0) {
+      newY = Math.ceil(player.y);
+    }
+    player.vy = 0;
+  }
+  player.y = newY;
+
+  // Camera follow
+  const viewTilesX = canvas.width / TILE;
+  const viewTilesY = canvas.height / TILE;
+  camX = (player.x + player.w/2) * TILE - canvas.width / 2;
+  camY = (player.y + player.h/2) * TILE - canvas.height / 2;
+  // clamp camera to world bounds
+  camX = Math.max(0, Math.min(WORLD_W * TILE - canvas.width, camX));
+  camY = Math.max(0, Math.min(WORLD_H * TILE - canvas.height, camY));
+
+  // HUD
+  document.getElementById('coords').textContent =
+    `x:${player.x.toFixed(1)} y:${player.y.toFixed(1)}`;
+}
+
+/* ---- Mouse place/remove ---- */
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+canvas.addEventListener('mousedown', e => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left + camX;
+  const my = e.clientY - rect.top + camY;
+  const tx = Math.floor(mx / TILE);
+  const ty = Math.floor(my / TILE);
+
+  if (!inBounds(tx, ty)) return;
+
+  if (e.button === 0) {
+    // Place selected block if target is empty and not inside player
+    const selectedBlock = Hotbar[selectedSlot];
+    if (BlockMeta[selectedBlock].solid) {
+      const wouldCollideWithPlayer =
+        tx + 1 > player.x && tx < player.x + player.w &&
+        ty + 1 > player.y && ty < player.y + player.h;
+      if (!wouldCollideWithPlayer && world[idx(tx, ty)] === Blocks.AIR) {
+        world[idx(tx, ty)] = selectedBlock;
+      }
+    } else {
+      // non-solid can overwrite air only
+      if (world[idx(tx, ty)] === Blocks.AIR) world[idx(tx, ty)] = selectedBlock;
+    }
+  } else if (e.button === 2) {
+    // Remove block
+    world[idx(tx, ty)] = Blocks.AIR;
+  }
+});
+
+/* ---- Render ---- */
+function drawTile(tx, ty, color) {
+  const { sx, sy } = worldToScreen(tx, ty);
+  ctx.fillStyle = color;
+  ctx.fillRect(sx, sy, TILE, TILE);
+  // tiny shading
+  ctx.globalAlpha = 0.08;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(sx, sy, TILE, TILE);
+  ctx.globalAlpha = 1.0;
+}
+
+function render() {
+  // Sky gradient
+  const g = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  g.addColorStop(0, "#78c6f0");
+  g.addColorStop(1, "#a8e3ff");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Visible tile bounds for culling
+  const startX = Math.max(0, Math.floor(camX / TILE) - 1);
+  const endX = Math.min(WORLD_W - 1, Math.floor((camX + canvas.width) / TILE) + 1);
+  const startY = Math.max(0, Math.floor(camY / TILE) - 1);
+  const endY = Math.min(WORLD_H - 1, Math.floor((camY + canvas.height) / TILE) + 1);
+
+  // Draw world
+  for (let ty = startY; ty <= endY; ty++) {
+    for (let tx = startX; tx <= endX; tx++) {
+      const b = world[idx(tx, ty)];
+      if (b === Blocks.AIR) continue;
+      drawTile(tx, ty, BlockMeta[b].color);
+    }
+  }
+
+  // Player
+  const { sx, sy } = worldToScreen(player.x, player.y);
+  ctx.fillStyle = "#202124";
+  ctx.fillRect(sx, sy, player.w * TILE, player.h * TILE);
+  // face
+  ctx.fillStyle = "#ffd166";
+  ctx.fillRect(sx + TILE * 0.2, sy + TILE * 0.2, TILE * 0.4, TILE * 0.4);
+
+  // Crosshair cursor (center screen)
+  ctx.strokeStyle = "rgba(0,0,0,0.4)";
+  ctx.beginPath();
+  ctx.moveTo(canvas.width/2 - 6, canvas.height/2);
+  ctx.lineTo(canvas.width/2 + 6, canvas.height/2);
+  ctx.moveTo(canvas.width/2, canvas.height/2 - 6);
+  ctx.lineTo(canvas.width/2, canvas.height/2 + 6);
+  ctx.stroke();
+
+  renderHotbar(); // keep hotbar in sync
+}
+
+/* ---- Hotbar UI ---- */
+function renderHotbar() {
+  const hb = document.getElementById('hotbar');
+  hb.innerHTML = "";
+  Hotbar.forEach((b, i) => {
+    const el = document.createElement('div');
+    el.className = "slot" + (i === selectedSlot ? " active" : "");
+    el.textContent = (i + 1);
+    el.title = BlockMeta[b].name;
+    el.style.background = BlockMeta[b].color ?? "#111";
+    el.addEventListener('click', () => { selectedSlot = i; renderHotbar(); });
+    hb.appendChild(el);
+  });
+}
+renderHotbar();
+</script>
+</body>
+</html>
